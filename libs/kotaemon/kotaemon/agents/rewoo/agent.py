@@ -19,6 +19,9 @@ from .planner import Planner
 from .solver import Solver
 
 
+logger = logging.getLogger(__name__)
+
+
 class RewooAgent(BaseAgent):
     """Distributive RewooAgent class inherited from BaseAgent.
     Implementing ReWOO paradigm https://arxiv.org/pdf/2305.18323.pdf"""
@@ -42,6 +45,13 @@ class RewooAgent(BaseAgent):
     max_context_length: int = Param(
         default=3000,
         help="Max context length for each tool output.",
+    )
+    max_worker_concurrency: int = Param(
+        default=4,
+        help=(
+            "Maximum number of ReWOO evidence tasks started in one DAG level. "
+            "This also bounds concurrent upstream embedding/tool requests."
+        ),
     )
     trim_func: TokenSplitter | None = None
 
@@ -124,31 +134,60 @@ class RewooAgent(BaseAgent):
         evidences: dict[str, str] = dict()
         dependence: dict[str, list[str]] = dict()
         for line in planner_response.splitlines():
-            if line.startswith("#E") and line[2].isdigit():
-                e, tool_call = line.split(":", 1)
-                e, tool_call = e.strip(), tool_call.strip()
-                if len(e) == 3:
-                    dependence[e] = []
-                    evidences[e] = tool_call
-                    for var in re.findall(r"#E\d+", tool_call):
-                        if var in evidences:
-                            dependence[e].append(var)
-                else:
-                    evidences[e] = "No evidence found"
+            if not line.startswith("#E") or len(line) < 3 or not line[2].isdigit():
+                continue
+            if ":" not in line:
+                continue
+
+            e, tool_call = line.split(":", 1)
+            match = re.fullmatch(r"#E(\d+)", e.strip())
+            if match is None:
+                continue
+            e = f"#E{match.group(1)}"
+            evidences[e] = tool_call.strip()
+            dependence[e] = []
+
+        # Build edges after collecting all evidence. Two-pass parsing keeps
+        # #E10+ working and tolerates forward references in planner output.
+        for e, tool_call in evidences.items():
+            for reference in re.findall(r"#E\d+", tool_call):
+                if reference != e and reference in evidences and (
+                    reference not in dependence[e]
+                ):
+                    dependence[e].append(reference)
+
         level = []
-        while dependence:
-            select = [i for i in dependence if not dependence[i]]
+        remaining = dict(dependence)
+        while remaining:
+            select = [e for e, dependencies in remaining.items() if not dependencies]
             if len(select) == 0:
                 raise ValueError("Circular dependency detected.")
             level.append(select)
-            for item in select:
-                dependence.pop(item)
-            for item in dependence:
-                for i in select:
-                    if i in dependence[item]:
-                        dependence[item].remove(i)
+            for e in select:
+                remaining.pop(e)
+            for dependencies in remaining.values():
+                for e in select:
+                    if e in dependencies:
+                        dependencies.remove(e)
 
         return evidences, level
+
+    @staticmethod
+    def _resolve_evidence_variables(
+        tool_input: str, worker_evidences: dict[str, str]
+    ) -> str:
+        """Replace exact #E<id> references in one regex pass.
+
+        Sequential ``str.replace`` would rewrite the ``#E1`` prefix inside
+        ``#E10``. A single greedy token substitution preserves IDs with any
+        number of digits and maps each reference to its completed evidence.
+        """
+
+        def replace_reference(match: re.Match[str]) -> str:
+            reference = match.group(0)
+            return worker_evidences.get(reference, reference)
+
+        return re.sub(r"#E\d+", replace_reference, tool_input)
 
     def _run_plugin(
         self,
@@ -169,21 +208,21 @@ class RewooAgent(BaseAgent):
             tool, tool_input = tool_call.split("[", 1)
             tool_input = tool_input[:-1]
             # find variables in input and replace with previous evidences
-            for var in re.findall(r"#E\d+", tool_input):
-                print("Tool input: ", tool_input)
-                print("Var: ", var)
-                print("Worker evidences: ", worker_evidences)
-                if var in worker_evidences:
-                    tool_input = tool_input.replace(
-                        var, worker_evidences.get(var, "") or ""
-                    )
+            resolved_tool_input = self._resolve_evidence_variables(
+                tool_input, worker_evidences
+            )
+            print("Tool input: ", tool_input)
+            print("Resolved tool input: ", resolved_tool_input)
+            print("Worker evidences: ", worker_evidences)
+            tool_input = resolved_tool_input
             try:
                 selected_plugin = self._find_plugin(tool)
                 if selected_plugin is None:
                     raise ValueError("Invalid plugin detected")
                 tool_response = selected_plugin(tool_input)
                 result["evidence"] = get_plugin_response_content(tool_response)
-            except ValueError:
+            except Exception as e:
+                logger.warning("ReWOO evidence %s failed: %s", e, e, exc_info=True)
                 result["evidence"] = "No evidence found."
             finally:
                 output.panel_print(
@@ -211,7 +250,8 @@ class RewooAgent(BaseAgent):
         """
         worker_evidences: dict[str, str] = dict()
         plugin_cost, plugin_token = 0.0, 0.0
-        with ThreadPoolExecutor() as pool:
+        max_workers = getattr(self, "max_worker_concurrency", 4) or None
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
             for level in evidences_level:
                 results = []
                 for e in level:

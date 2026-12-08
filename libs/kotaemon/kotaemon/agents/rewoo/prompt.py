@@ -17,6 +17,9 @@ You should store each evidence into a distinct variable #E1, #E2, #E3 ... that c
 #E2: <toolname>[<input here, you can use #E1 to represent its expected output>]
 And so on...
 
+Number evidences with their complete sequential identifier (for example #E10,
+#E11 and #E12), and always reference the full identifier in later tool inputs.
+
 ##Your Task##
 {task}
 

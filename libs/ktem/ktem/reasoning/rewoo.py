@@ -1,5 +1,6 @@
 import html
 import logging
+import os
 from difflib import SequenceMatcher
 from typing import AnyStr, Generator, Optional, Type
 
@@ -10,6 +11,7 @@ from ktem.utils.generator import Generator as GeneratorWrapper
 from ktem.utils.render import Render
 from langchain.text_splitter import CharacterTextSplitter
 from pydantic import BaseModel, Field
+from theflow.settings import settings as flowsettings
 
 from kotaemon.agents import (
     BaseTool,
@@ -42,6 +44,9 @@ DEFAULT_PLANNER_PROMPT = (
     "#Plan2: <describe next plan>\n"
     "#E2: <toolname>[<input here, you can use #E1 to represent its expected output>]\n"
     "And so on...\n\n"
+    "Number evidences with their complete sequential identifier "
+    "(for example #E10, #E11 and #E12), and always reference the full "
+    "identifier in later tool inputs.\n\n"
     "##Your Task##\n"
     "{task}\n\n"
     "##Now Begin##\n"
@@ -245,14 +250,16 @@ class RewooAgentPipeline(BaseReasoning):
         return Document(
             channel="info",
             content=Render.collapsible(
-                header=header,
+                header=html.escape(header, quote=False),
                 content=Render.table("\n".join(content)),
                 open=False,
             ),
         )
 
     def format_info_panel_planner(self, planner_output):
-        planner_output = planner_output.replace("\n", "<br>")
+        planner_output = html.escape(planner_output, quote=False).replace(
+            "\n", "<br>"
+        )
         return Document(
             channel="info",
             content=Render.collapsible(
@@ -324,7 +331,7 @@ class RewooAgentPipeline(BaseReasoning):
                 Document(
                     channel="info",
                     content=Render.collapsible(
-                        header=segment[0],
+                        header=html.escape(segment[0], quote=False),
                         content=Render.table("\n".join(segment[1:])),
                         open=True,
                     ),
@@ -405,6 +412,12 @@ class RewooAgentPipeline(BaseReasoning):
                 max_context_length_setting // DEFAULT_AGENT_STEPS
             )
 
+        max_tool_concurrency = settings.get(
+            f"{prefix}.max_tool_concurrency",
+            settings.get("reasoning.max_tool_concurrency", 4),
+        )
+        pipeline.agent.max_worker_concurrency = int(max_tool_concurrency or 4)
+
         tools = []
         for tool_name in settings[f"{prefix}.tools"]:
             if tool_name.startswith(MCP_TOOL_PREFIX):
@@ -416,11 +429,26 @@ class RewooAgentPipeline(BaseReasoning):
                     mcp_tools = create_tools_from_config(config, enabled_tools)
                     tools.extend(mcp_tools)
             else:
-                tool = TOOL_REGISTRY[tool_name]
                 if tool_name == "SearchDoc":
-                    tool.retrievers = retrievers
+                    # Use a pipeline-local tool instance so one chat run cannot
+                    # leave another run's retrievers attached to the registry.
+                    tool = DocSearchTool(retrievers=list(retrievers or []))
                 elif tool_name == "LLM":
-                    tool.llm = solver_llm
+                    # Normal application deployments execute the selected model.
+                    # The public demo keeps the historical deterministic tool
+                    # and must not issue a tool-model request.
+                    demo_env = os.getenv("KH_DEMO_MODE", "").strip().lower() in {
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    }
+                    demo_mode = bool(
+                        getattr(flowsettings, "KH_DEMO_MODE", False)
+                    ) or demo_env
+                    tool = LLMTool(llm=solver_llm, dummy_mode=demo_mode)
+                else:
+                    tool = TOOL_REGISTRY[tool_name]
                 tools.append(tool)
         pipeline.agent.plugins = tools
         pipeline.agent.output_lang = SUPPORTED_LANGUAGE_MAP.get(

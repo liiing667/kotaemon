@@ -25,13 +25,20 @@ class LLMTool(BaseTool):
     dummy_mode: bool = True
 
     def _run_tool(self, query: AnyStr) -> str:
-        output = None
         try:
             if not self.dummy_mode:
                 response = self.llm(query)
             else:
                 response = None
-        except ValueError:
-            raise ToolException("LLM Tool call failed")
-        output = response.text if response else "<->"
+        except Exception as exc:
+            raise ToolException(f"LLM Tool call failed: {exc}") from exc
+
+        if response is None:
+            # The default/demo configuration intentionally uses this
+            # deterministic placeholder and never invokes the configured model.
+            return "<->"
+
+        output = getattr(response, "text", None)
+        if output is None:
+            output = str(response)
         return output
