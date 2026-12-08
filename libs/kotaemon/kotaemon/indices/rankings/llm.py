@@ -25,6 +25,9 @@ class LLMReranking(BaseReranking):
     prompt_template: PromptTemplate = PromptTemplate(template=RERANK_PROMPT_TEMPLATE)
     top_k: int = 3
     concurrent: bool = True
+    # Keep the number of in-flight relevance requests bounded.  A large batch
+    # should not create one worker per document.
+    max_workers: int = 4
 
     def run(
         self,
@@ -36,15 +39,24 @@ class LLMReranking(BaseReranking):
         output_parser = BooleanOutputParser()
 
         if self.concurrent:
-            with ThreadPoolExecutor() as executor:
-                futures = []
-                for doc in documents:
-                    _prompt = self.prompt_template.populate(
-                        question=query, context=doc.get_content()
-                    )
-                    futures.append(executor.submit(lambda: self.llm(_prompt).text))
-
-                results = [future.result() for future in futures]
+            prompts = [
+                self.prompt_template.populate(
+                    question=query, context=doc.get_content()
+                )
+                for doc in documents
+            ]
+            if prompts:
+                workers = max(1, min(self.max_workers, len(prompts)))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    # Pass the prompt as an argument to avoid the classic loop
+                    # closure bug where every worker reads the final prompt and
+                    # judges the wrong chunk.
+                    futures = [
+                        executor.submit(self.llm, prompt) for prompt in prompts
+                    ]
+                    results = [future.result().text for future in futures]
+            else:
+                results = []
         else:
             results = []
             for doc in documents:

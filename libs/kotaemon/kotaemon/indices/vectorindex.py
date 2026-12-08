@@ -131,6 +131,28 @@ class VectorRetrieval(BaseRetrieval):
             documents = documents[:top_k]
         return documents
 
+    @staticmethod
+    def _dedupe_documents(
+        documents: Sequence[RetrievedDocument],
+    ) -> list[RetrievedDocument]:
+        """Keep only the first occurrence of each document id.
+
+        Hybrid retrieval can surface the same chunk from both the vector store and
+        the document store.  The two stores use different result types (document
+        objects and ids), so comparing them directly does not detect the overlap.
+        De-duplicate by the stable document id instead while preserving order.
+        """
+        deduped: list[RetrievedDocument] = []
+        seen_ids: set[str] = set()
+        for doc in documents:
+            doc_id = getattr(doc, "doc_id", None)
+            if doc_id is not None:
+                if doc_id in seen_ids:
+                    continue
+                seen_ids.add(doc_id)
+            deduped.append(doc)
+        return deduped
+
     def run(
         self, text: str | Document, top_k: Optional[int] = None, **kwargs
     ) -> list[RetrievedDocument]:
@@ -224,17 +246,26 @@ class VectorRetrieval(BaseRetrieval):
             vs_query_thread.join()
             ds_query_thread.join()
 
-            result = [
-                RetrievedDocument(**doc.to_dict(), score=-1.0)
-                for doc in ds_docs
-                if doc not in vs_ids
-            ]
-            result += [
-                RetrievedDocument(**doc.to_dict(), score=score)
-                for doc, score in zip(vs_docs, vs_scores)
-            ]
+            # Keyword hits and semantic hits must both be preserved.  If a chunk
+            # is returned by both searches, keep it only once and retain the
+            # similarity score from the vector store.
+            vector_id_set = set(vs_ids)
+            merged: dict[str, RetrievedDocument] = {}
+            for doc in ds_docs:
+                doc_id = doc.doc_id
+                if doc_id in vector_id_set or doc_id in merged:
+                    continue
+                merged[doc_id] = RetrievedDocument(
+                    **doc.to_dict(), score=-1.0
+                )
+            for doc, score in zip(vs_docs, vs_scores):
+                merged[doc.doc_id] = RetrievedDocument(**doc.to_dict(), score=score)
+            result = list(merged.values())
             print(f"Got {len(vs_docs)} from vectorstore")
             print(f"Got {len(ds_docs)} from docstore")
+
+        # Make sure duplicated chunks do not reach rerankers or the final context.
+        result = self._dedupe_documents(result)
 
         # use additional reranker to re-order the document list
         if self.rerankers and text:
@@ -294,7 +325,7 @@ class VectorRetrieval(BaseRetrieval):
 
             additional_docs.append(RetrievedDocument(**doc_dict, score=text_doc.score))
 
-        result = additional_docs + non_thumbnail_docs
+        result = self._dedupe_documents(additional_docs + non_thumbnail_docs)
 
         if not result:
             # return output from raw retrieved thumbnails

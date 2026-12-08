@@ -7,6 +7,7 @@ import threading
 import time
 import warnings
 from collections import defaultdict
+from copy import copy as shallow_copy
 from copy import deepcopy
 from functools import lru_cache
 from hashlib import sha256
@@ -194,7 +195,13 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
             table_pages[doc.metadata["file_name"]].append(doc.metadata["page_label"])
 
         queries: list[dict] = [
-            {"$and": [{"file_name": {"$eq": fn}}, {"page_label": {"$in": pls}}]}
+            {
+                "$and": [
+                    {"file_id": {"$in": doc_ids}},
+                    {"file_name": {"$eq": fn}},
+                    {"page_label": {"$in": pls}},
+                ]
+            }
             for fn, pls in table_pages.items()
         ]
         if queries:
@@ -202,15 +209,23 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
                 extra_docs = self.vector_retrieval(
                     text="",
                     top_k=50,
+                    scope=chunk_ids,
                     where=queries[0] if len(queries) == 1 else {"$or": queries},
                 )
+                selected_file_ids = set(doc_ids)
                 for doc in extra_docs:
+                    file_id = doc.metadata.get("file_id")
+                    if file_id is not None and file_id not in selected_file_ids:
+                        continue
                     if doc.doc_id not in retrieved_id:
                         docs.append(doc)
+                        retrieved_id.add(doc.doc_id)
             except Exception:
                 print("Error retrieving additional tables")
 
-        return docs
+        # Extra table retrieval can return the same chunk through several pages or
+        # filter branches.  Never expose the same chunk more than once.
+        return VectorRetrieval._dedupe_documents(docs)
 
     def generate_relevant_scores(
         self, query: str, documents: list[RetrievedDocument]
@@ -289,6 +304,23 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
         """
         use_llm_reranking = user_settings.get("use_llm_reranking", False)
 
+        reranker_name = index_settings.get(
+            "reranking", reranking_models_manager.get_default_name()
+        )
+        reranker = reranking_models_manager[reranker_name]
+        # Reranking components are stored in a process-wide manager.  The LLM
+        # attached to a reranker is selected per user, so each retriever must get
+        # its own copy; otherwise a later user's choice overwrites the earlier
+        # one.
+        if isinstance(reranker, LLMReranking) or hasattr(reranker, "llm"):
+            try:
+                reranker = deepcopy(reranker)
+            except Exception:
+                # A reranker may hold a non-copyable client.  A shallow copy is
+                # sufficient here because only the top-level LLM selection is
+                # replaced below.
+                reranker = shallow_copy(reranker)
+
         retriever = cls(
             get_extra_table=user_settings["prioritize_table"],
             top_k=user_settings["num_retrieval"],
@@ -300,19 +332,13 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
             ],
             retrieval_mode=user_settings["retrieval_mode"],
             llm_scorer=(LLMTrulensScoring() if use_llm_reranking else None),
-            rerankers=[
-                reranking_models_manager[
-                    index_settings.get(
-                        "reranking", reranking_models_manager.get_default_name()
-                    )
-                ]
-            ],
+            rerankers=[reranker],
         )
         if not user_settings["use_reranking"]:
             retriever.rerankers = []  # type: ignore
 
         for reranker in retriever.rerankers:
-            if isinstance(reranker, LLMReranking):
+            if isinstance(reranker, LLMReranking) or hasattr(reranker, "llm"):
                 reranker.llm = llms.get(
                     user_settings["reranking_llm"], llms.get_default()
                 )

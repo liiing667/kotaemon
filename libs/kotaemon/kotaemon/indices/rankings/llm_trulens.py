@@ -119,48 +119,43 @@ class LLMTrulensScoring(LLMReranking):
         filtered_docs = []
 
         documents = sorted(documents, key=lambda doc: doc.get_content())
+        messages_batch = []
+        for doc in documents:
+            chunked_doc_content = self.trim_func(
+                [
+                    Document(content=doc.get_content())
+                    # skip metadata which cause troubles
+                ]
+            )[0].text
+
+            messages = [
+                SystemMessage(self.system_prompt_template.populate()),
+                HumanMessage(
+                    self.user_prompt_template.populate(
+                        question=query, context=chunked_doc_content
+                    )
+                ),
+            ]
+            messages_batch.append(messages)
+
         if self.concurrent:
-            with ThreadPoolExecutor() as executor:
-                futures = []
-                for doc in documents:
-                    chunked_doc_content = self.trim_func(
-                        [
-                            Document(content=doc.get_content())
-                            # skip metadata which cause troubles
-                        ]
-                    )[0].text
-
-                    messages = []
-                    messages.append(
-                        SystemMessage(self.system_prompt_template.populate())
-                    )
-                    messages.append(
-                        HumanMessage(
-                            self.user_prompt_template.populate(
-                                question=query, context=chunked_doc_content
-                            )
-                        )
-                    )
-
-                    def llm_call():
-                        return self.llm(messages).text
-
-                    futures.append(executor.submit(llm_call))
-
-                results = [future.result() for future in futures]
+            if messages_batch:
+                workers = max(1, min(self.max_workers, len(messages_batch)))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    # Each document gets its own messages object.  Submit them as
+                    # arguments so no worker can observe another iteration's
+                    # context (or the final context only).
+                    futures = [
+                        executor.submit(self.llm, messages)
+                        for messages in messages_batch
+                    ]
+                    results = [future.result().text for future in futures]
+            else:
+                results = []
         else:
-            results = []
-            for doc in documents:
-                messages = []
-                messages.append(SystemMessage(self.system_prompt_template.populate()))
-                messages.append(
-                    SystemMessage(
-                        self.user_prompt_template.populate(
-                            question=query, context=doc.get_content()
-                        )
-                    )
-                )
-                results.append(self.llm(messages).text)
+            results = [
+                self.llm(messages).text for messages in messages_batch
+            ]
 
         # use Boolean parser to extract relevancy output from LLM
         results = [

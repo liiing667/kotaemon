@@ -21,15 +21,23 @@ class LLMScoring(LLMReranking):
         output_parser = BooleanOutputParser()
 
         if self.concurrent:
-            with ThreadPoolExecutor() as executor:
-                futures = []
-                for doc in documents:
-                    _prompt = self.prompt_template.populate(
-                        question=query, context=doc.get_content()
-                    )
-                    futures.append(executor.submit(lambda: self.llm(_prompt)))
-
-                results = [future.result() for future in futures]
+            prompts = [
+                self.prompt_template.populate(
+                    question=query, context=doc.get_content()
+                )
+                for doc in documents
+            ]
+            if prompts:
+                workers = max(1, min(self.max_workers, len(prompts)))
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    # Bind each prompt to its own submission rather than
+                    # capturing the loop variable in a late-bound closure.
+                    futures = [
+                        executor.submit(self.llm, prompt) for prompt in prompts
+                    ]
+                    results = [future.result() for future in futures]
+            else:
+                results = []
         else:
             results = []
             for doc in documents:
