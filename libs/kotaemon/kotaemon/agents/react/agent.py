@@ -1,9 +1,6 @@
 import logging
 import re
-from functools import partial
 from typing import Optional
-
-import tiktoken
 
 from kotaemon.agents.base import BaseAgent, BaseLLM
 from kotaemon.agents.io import AgentAction, AgentFinish, AgentOutput, AgentType
@@ -11,6 +8,7 @@ from kotaemon.agents.tools import BaseTool
 from kotaemon.base import Document, Param
 from kotaemon.indices.splitters import TokenSplitter
 from kotaemon.llms import PromptTemplate
+from kotaemon.tokenization import safe_token_encode
 
 FINAL_ANSWER_ACTION = "Final Answer:"
 
@@ -155,11 +153,7 @@ class ReactAgent(BaseAgent):
                 chunk_size=self.max_context_length,
                 chunk_overlap=0,
                 separator=" ",
-                tokenizer=partial(
-                    tiktoken.encoding_for_model("gpt-3.5-turbo").encode,
-                    allowed_special=set(),
-                    disallowed_special="all",
-                ),
+                tokenizer=safe_token_encode,
             )
         )
         if isinstance(text, str):

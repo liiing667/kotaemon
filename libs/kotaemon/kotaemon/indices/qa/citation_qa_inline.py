@@ -1,4 +1,3 @@
-import re
 import threading
 from collections import defaultdict
 from dataclasses import dataclass
@@ -9,9 +8,15 @@ import numpy as np
 from kotaemon.base import AIMessage, Document, HumanMessage, SystemMessage
 from kotaemon.llms import PromptTemplate
 
+from .citation_format import (
+    FinalAnswerStreamParser,
+    build_citation_references,
+    normalize_evidence_text,
+    render_citation_links,
+    resolve_phrase_span,
+)
 from .citation_qa import CITATION_TIMEOUT, MAX_IMAGES, AnswerWithContextPipeline
 from .format_context import EVIDENCE_MODE_FIGURE
-from .utils import find_start_end_phrase
 
 DEFAULT_QA_CITATION_PROMPT = """
 Use the following pieces of context to answer the question at the end.
@@ -101,94 +106,20 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
         return prompt, evidence
 
     def answer_to_citations(self, answer) -> list[InlineEvidence]:
-        citations: list[InlineEvidence] = []
-        lines = answer.split("\n")
-
-        current_evidence = None
-
-        for line in lines:
-            # check citation idx using regex
-            match = re.match(CITATION_PATTERN, line.lower())
-
-            if match:
-                try:
-                    parsed_citation_idx = int(match.group(1))
-                except ValueError:
-                    parsed_citation_idx = None
-
-                # conclude the current evidence if exists
-                if current_evidence:
-                    citations.append(current_evidence)
-                    current_evidence = None
-
-                current_evidence = InlineEvidence(idx=parsed_citation_idx)
-            else:
-                for keyword in [START_ANSWER_PATTERN, END_ANSWER_PATTERN]:
-                    if line.lower().startswith(keyword):
-                        matched_phrase = line[len(keyword) :].strip()
-                        if not current_evidence:
-                            current_evidence = InlineEvidence(idx=None)
-
-                        if keyword == START_ANSWER_PATTERN:
-                            current_evidence.start_phrase = matched_phrase
-                        else:
-                            current_evidence.end_phrase = matched_phrase
-
-                        break
-
-            if (
-                current_evidence
-                and current_evidence.end_phrase
-                and current_evidence.start_phrase
-            ):
-                citations.append(current_evidence)
-                current_evidence = None
-
-        if current_evidence:
-            citations.append(current_evidence)
-
-        return citations
+        """Parse citation blocks in either ``[n]`` or ``【n】`` notation."""
+        references = build_citation_references(answer)
+        return [
+            InlineEvidence(
+                start_phrase=ref.start_phrase,
+                end_phrase=ref.end_phrase,
+                idx=ref.citation_id,
+            )
+            for ref in references
+        ]
 
     def replace_citation_with_link(self, answer: str):
-        # Define the regex pattern to match 【number】
-        pattern = r"【\d+】"
-        alternate_pattern = r"\[\d+\]"
-
-        # Regular expression to match merged citations
-        multi_pattern = r"【([\d,\s]+)】"
-
-        # Function to replace merged citations with independent ones
-        def split_citations(match):
-            # Extract the numbers, split by comma, and create individual citations
-            numbers = match.group(1).split(",")
-            return "".join(f"【{num.strip()}】" for num in numbers)
-
-        # Replace merged citations in the text
-        answer = re.sub(multi_pattern, split_citations, answer)
-
-        # Find all citations in the answer
-        matches = list(re.finditer(pattern, answer))
-        if not matches:
-            matches = list(re.finditer(alternate_pattern, answer))
-
-        matched_citations = set()
-        for match in matches:
-            citation = match.group()
-            matched_citations.add(citation)
-
-        for citation in matched_citations:
-            citation_id = citation[1:-1]
-            answer = answer.replace(
-                citation,
-                (
-                    "<a href='#' class='citation' "
-                    f"id='mark-{citation_id}'>【{citation_id}】</a>"
-                ),
-            )
-
-        answer = answer.replace(START_CITATION, "")
-
-        return answer
+        """Render both ASCII and CJK citation markers as evidence links."""
+        return render_citation_links(answer or "")
 
     def stream(  # type: ignore
         self,
@@ -252,42 +183,39 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
             # append main prompt
             messages.append(HumanMessage(content=prompt))
 
-        final_answer = ""
-
+        answer_parser = FinalAnswerStreamParser()
         try:
             # try streaming first
             print("Trying LLM streaming")
             for out_msg in self.llm.stream(messages):
-                if evidence:
-                    if START_ANSWER in output:
-                        if not final_answer:
-                            try:
-                                left_over_answer = output.split(START_ANSWER)[
-                                    1
-                                ].lstrip()
-                            except IndexError:
-                                left_over_answer = ""
-                            if left_over_answer:
-                                out_msg.text = left_over_answer + out_msg.text
+                chunk = getattr(out_msg, "text", "") or ""
+                output += chunk
+                logprobs += getattr(out_msg, "logprobs", []) or []
 
-                        final_answer += (
-                            out_msg.text.lstrip() if not final_answer else out_msg.text
-                        )
-                        yield Document(channel="chat", content=out_msg.text)
-
-                        # check for the edge case of citation list is repeated
-                        # with smaller LLMs
-                        if START_CITATION in out_msg.text:
-                            break
-                else:
+                if not evidence:
                     yield Document(channel="chat", content=out_msg.text)
+                    continue
 
-                output += out_msg.text
-                logprobs += out_msg.logprobs
+                # The parser handles a marker/citation split across arbitrary
+                # stream boundaries and only exposes the final answer section.
+                answer_delta = answer_parser.feed(chunk)
+                if answer_delta:
+                    yield Document(channel="chat", content=answer_delta)
         except NotImplementedError:
             print("Streaming is not supported, falling back to normal processing")
-            output = self.llm(messages).text
-            yield Document(channel="chat", content=output)
+            fallback_output = self.llm(messages).text or ""
+            output = fallback_output
+            if evidence:
+                answer_delta = answer_parser.feed(fallback_output)
+                if answer_delta:
+                    yield Document(channel="chat", content=answer_delta)
+            else:
+                yield Document(channel="chat", content=fallback_output)
+
+        if evidence:
+            final_answer = answer_parser.finish()
+        else:
+            final_answer = output
 
         if logprobs:
             qa_score = np.exp(np.average(logprobs))
@@ -299,7 +227,9 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
         if mindmap_thread:
             mindmap_thread.join(timeout=CITATION_TIMEOUT)
 
-        # convert citation to link
+        # Keep the plain answer in the returned Document metadata; the chat
+        # stream receives a final normalized HTML render with both citation
+        # syntaxes linked to canonical evidence IDs.
         answer = Document(
             text=final_answer,
             metadata={
@@ -310,12 +240,11 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
             },
         )
 
-        # yield the final answer
-        final_answer = self.replace_citation_with_link(final_answer)
+        rendered_answer = self.replace_citation_with_link(final_answer)
 
-        if final_answer:
+        if rendered_answer:
             yield Document(channel="chat", content=None)
-            yield Document(channel="chat", content=final_answer)
+            yield Document(channel="chat", content=rendered_answer)
 
         return answer
 
@@ -327,6 +256,7 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
             return spans
 
         evidences = answer.metadata["citation"]
+        normalized_docs = [(doc, normalize_evidence_text(doc.text)) for doc in docs]
 
         for e_id, evidence in enumerate(evidences):
             start_phrase, end_phrase = evidence.start_phrase, evidence.end_phrase
@@ -339,16 +269,28 @@ class AnswerWithInlineCitation(AnswerWithContextPipeline):
             best_match_length = 0
             best_match_doc_idx = None
 
-            for doc in docs:
-                match, match_length = find_start_end_phrase(
-                    start_phrase, end_phrase, doc.text
-                )
-                if best_match is None or (
-                    match is not None and match_length > best_match_length
-                ):
-                    best_match = match
-                    best_match_length = match_length
-                    best_match_doc_idx = doc.doc_id
+            def scan_documents(*, allow_fuzzy: bool):
+                nonlocal best_match, best_match_length, best_match_doc_idx
+                for doc, normalized_text in normalized_docs:
+                    match, match_length = resolve_phrase_span(
+                        start_phrase,
+                        end_phrase,
+                        normalized_text,
+                        allow_fuzzy=allow_fuzzy,
+                    )
+                    if best_match is None or (
+                        match is not None and match_length > best_match_length
+                    ):
+                        best_match = match
+                        best_match_length = match_length
+                        best_match_doc_idx = doc.doc_id
+
+            # Exact copied phrases are the common case.  Avoid running fuzzy
+            # SequenceMatcher against every large unrelated chunk before an
+            # exact evidence document has been found.
+            scan_documents(allow_fuzzy=False)
+            if best_match is None:
+                scan_documents(allow_fuzzy=True)
 
             if best_match is not None and best_match_doc_idx is not None:
                 spans[best_match_doc_idx].append(

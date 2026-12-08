@@ -140,7 +140,7 @@ function onBlockLoad() {
     );
     // Use regex to strip 【id】from search phrases
     search_phrases = search_phrases.map((phrase) =>
-      phrase.replace(/【\d+】/g, "")
+      phrase.replace(/[【\[]\s*\d+(?:\s*[,，、]\s*\d+)*\s*[】\]]/g, "")
     );
 
     // var phrase = target.getAttribute("data-phrase");

@@ -13,6 +13,7 @@ from tenacity import (
 from theflow.utils.modules import import_dotted_string
 
 from kotaemon.base import Param
+from kotaemon.tokenization import encode_plain_text
 
 from .base import BaseEmbeddings, Document, DocumentWithEmbedding
 
@@ -28,7 +29,7 @@ def split_text_by_chunk_size(text: str, chunk_size: int) -> list[list[int]]:
         list of chunks (as tokens)
     """
     encoding = tiktoken.get_encoding("cl100k_base")
-    tokens = iter(encoding.encode(text))
+    tokens = iter(encode_plain_text(text, encoder=encoding))
     result = []
     while chunk := list(islice(tokens, chunk_size)):
         result.append(chunk)

@@ -107,7 +107,7 @@ class FullQAPipeline(BaseReasoning):
 
     def retrieve(
         self, message: str, history: list
-    ) -> tuple[list[RetrievedDocument], list[Document]]:
+    ) -> tuple[list[RetrievedDocument], Generator[Document, None, None]]:
         """Retrieve the documents based on the message"""
         # if len(message) < self.trigger_context:
         #     # prefer adding context for short user questions, avoid adding context for
@@ -147,21 +147,25 @@ class FullQAPipeline(BaseReasoning):
 
             plot_docs.extend(retriever_docs_plot)
 
-        info = [
-            Document(
-                channel="info",
-                content=Render.collapsible_with_header(doc, open_collapsible=True),
-            )
-            for doc in docs
-        ] + [
-            Document(
-                channel="plot",
-                content=doc.metadata.get("data", ""),
-            )
-            for doc in plot_docs
-        ]
+        def iter_retrieval_outputs() -> Generator[Document, None, None]:
+            # Render and emit panels one at a time.  Keeping all 64 rendered
+            # HTML panels in a list while the later citation pass runs would
+            # retain a second full copy of the large evidence corpus.
+            for doc in docs:
+                yield Document(
+                    channel="info",
+                    content=Render.collapsible_with_header(
+                        doc, open_collapsible=True
+                    ),
+                )
 
-        return docs, info
+            for doc in plot_docs:
+                yield Document(
+                    channel="plot",
+                    content=doc.metadata.get("data", ""),
+                )
+
+        return docs, iter_retrieval_outputs()
 
     def prepare_mindmap(self, answer) -> Document | None:
         mindmap = answer.metadata["mindmap"]

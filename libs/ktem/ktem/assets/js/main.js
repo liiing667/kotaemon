@@ -121,25 +121,50 @@ function run() {
 
   globalThis.scrollToCitation = async (event) => {
     event.preventDefault(); // Prevent the default link behavior
-    var citationId = event.target.getAttribute("id");
+    if (globalThis.navigateToCitation) {
+      return globalThis.navigateToCitation(event);
+    }
+
+    var link = event.currentTarget || event.target;
+    var citationId =
+      link.getAttribute("data-citation-id") || link.getAttribute("id") || "";
+    citationId = citationId.replace(/^mark-/, "");
 
     await sleep(100); // Sleep for 100 milliseconds
 
     // check if modal is open
     var modal = document.getElementById("pdf-modal");
-    var citation = document.querySelector('mark[id="' + citationId + '"]');
+    var citation = document.querySelector(
+      'mark[id="mark-' + citationId + '"]'
+    );
 
     if (modal.style.display == "block") {
       // trigger on click event of PDF Preview link
       var detail_elem = citation;
       // traverse up the DOM tree to find the parent element with tag detail
-      while (detail_elem.tagName.toLowerCase() != "details") {
+      while (
+        detail_elem &&
+        detail_elem.tagName &&
+        detail_elem.tagName.toLowerCase() != "details"
+      ) {
         detail_elem = detail_elem.parentElement;
       }
-      detail_elem.getElementsByClassName("pdf-link").item(0).click();
+      var pdfLink =
+        detail_elem && detail_elem.getElementsByClassName("pdf-link").item(0);
+      if (pdfLink) {
+        pdfLink.click();
+      }
     } else {
       if (citation) {
+        var details = citation.closest ? citation.closest("details") : null;
+        if (details) {
+          details.open = true;
+        }
         citation.scrollIntoView({ behavior: "smooth" });
+        citation.classList.add("citation-target-flash");
+        setTimeout(function () {
+          citation.classList.remove("citation-target-flash");
+        }, 1800);
       }
     }
   };
@@ -284,3 +309,103 @@ function run() {
     chatInput.focus();
   };
 }
+
+(function installCitationClickDelegation() {
+  if (globalThis.__kotaemonCitationDelegationInstalled) {
+    return;
+  }
+  globalThis.__kotaemonCitationDelegationInstalled = true;
+
+  function citationIdFromLink(link) {
+    const rawId =
+      link.getAttribute("data-citation-id") ||
+      link.id ||
+      (link.getAttribute("id") || "");
+    return String(rawId).replace(/^mark-/, "").trim();
+  }
+
+  globalThis.navigateToCitation = async (eventOrLink) => {
+    const event =
+      eventOrLink && typeof eventOrLink.preventDefault === "function"
+        ? eventOrLink
+        : null;
+    const link =
+      (event &&
+        event.currentTarget &&
+        event.currentTarget.closest &&
+        event.currentTarget.closest("a.citation")) ||
+      (event && event.target && event.target.closest
+        ? event.target.closest("a.citation")
+        : null) ||
+      (eventOrLink && eventOrLink.closest
+        ? eventOrLink.closest("a.citation")
+        : eventOrLink);
+
+    if (!link) {
+      return;
+    }
+    if (event) {
+      event.preventDefault();
+    }
+
+    const citationId = citationIdFromLink(link);
+    if (!citationId) {
+      return;
+    }
+
+    // Give Gradio/Markdown and the info panel a tick to finish rendering.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const escapedId =
+      typeof CSS !== "undefined" && CSS.escape
+        ? CSS.escape(citationId)
+        : citationId.replace(/(["\\])/g, "\\$1");
+    const citationMark = document.querySelector(
+      'mark[id="mark-' + escapedId + '"]'
+    );
+    const modal = document.getElementById("pdf-modal");
+
+    if (modal && modal.style.display === "block") {
+      let details = citationMark;
+      while (details && details.tagName && details.tagName.toLowerCase() !== "details") {
+        details = details.parentElement;
+      }
+      const pdfLink = details && details.querySelector(".pdf-link");
+      if (pdfLink) {
+        pdfLink.click();
+        return;
+      }
+    }
+
+    if (citationMark) {
+      const details = citationMark.closest("details");
+      if (details) {
+        details.open = true;
+      }
+      citationMark.scrollIntoView({ behavior: "smooth", block: "center" });
+      citationMark.classList.add("citation-target-flash");
+      setTimeout(() => {
+        citationMark.classList.remove("citation-target-flash");
+      }, 1800);
+    } else {
+      console.warn("Citation evidence mark not found for", citationId);
+    }
+  };
+
+  document.addEventListener("click", (event) => {
+    const link =
+      event.target && event.target.closest
+        ? event.target.closest("a.citation")
+        : null;
+    if (!link) {
+      return;
+    }
+    // Event-specific handlers installed by the chat completion hook already
+    // call preventDefault and the shared navigator.
+    if (event.defaultPrevented) {
+      return;
+    }
+    event.preventDefault();
+    globalThis.navigateToCitation(link);
+  });
+})();

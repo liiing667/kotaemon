@@ -398,6 +398,28 @@ details.evidence {
 .message a.citation {
   color: #10b981;
   text-decoration: none;
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0 1px;
+}
+
+mark.citation-target-flash {
+  background-color: #facc15 !important;
+  outline: 2px solid #f59e0b;
+  outline-offset: 1px;
+  animation: citation-flash 1.8s ease-out;
+}
+
+@keyframes citation-flash {
+  0% {
+    box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(250, 204, 21, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(250, 204, 21, 0);
+  }
 }
 
 /* pop-up for file tag in chat input*/

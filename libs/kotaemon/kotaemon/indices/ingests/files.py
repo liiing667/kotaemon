@@ -26,6 +26,7 @@ from kotaemon.loaders import (
     UnstructuredReader,
     WebReader,
 )
+from kotaemon.tokenization import safe_token_encode
 
 web_reader = WebReader()
 unstructured = UnstructuredReader()
@@ -90,6 +91,7 @@ class DocumentIngestor(BaseComponent):
         chunk_overlap=256,
         separator="\n\n",
         backup_separators=["\n", ".", " ", "\u200B"],
+        tokenizer=safe_token_encode,
     )
     override_file_extractors: dict[str, Type[BaseReader]] = {}
 
