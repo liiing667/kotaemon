@@ -18,6 +18,11 @@ from kotaemon.llms import BaseLLM, PromptTemplate
 from .planner import Planner
 from .solver import Solver
 
+# Upper bound on simultaneously in-flight tool calls across all ReWOO
+# workers. Keeping this bounded prevents fan-out bursts from overwhelming
+# tool services and keeps total latency predictable under concurrency.
+MAX_CONCURRENT_PLUGIN_CALLS = 4
+
 
 class RewooAgent(BaseAgent):
     """Distributive RewooAgent class inherited from BaseAgent.
@@ -185,6 +190,15 @@ class RewooAgent(BaseAgent):
                 result["evidence"] = get_plugin_response_content(tool_response)
             except ValueError:
                 result["evidence"] = "No evidence found."
+            except Exception as e:
+                # A failing tool (bad arguments, connection error, ...) must
+                # not abort the whole plan: surface it as the observation so
+                # the solver can continue and never report a failed call as a
+                # successful result.
+                logging.exception(f"Tool {tool} failed: {e}")
+                result["evidence"] = (
+                    f"Tool {tool} failed and produced no evidence: {e}"
+                )
             finally:
                 output.panel_print(
                     result["evidence"], f"[green] Function Response of [blue]{tool}: "
@@ -211,7 +225,7 @@ class RewooAgent(BaseAgent):
         """
         worker_evidences: dict[str, str] = dict()
         plugin_cost, plugin_token = 0.0, 0.0
-        with ThreadPoolExecutor() as pool:
+        with ThreadPoolExecutor(max_workers=MAX_CONCURRENT_PLUGIN_CALLS) as pool:
             for level in evidences_level:
                 results = []
                 for e in level:

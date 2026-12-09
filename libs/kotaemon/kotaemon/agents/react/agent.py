@@ -144,6 +144,29 @@ class ReactAgent(BaseAgent):
             function_map[plugin.name] = plugin
         return function_map
 
+    def _safe_call_tool(self, function_map: dict, action_name: str, tool_input: str):
+        """Invoke a tool, converting failures into recoverable observations.
+
+        A tool error (invalid arguments, connection failure, ...) must never
+        crash the whole agent run. The error text is returned as the
+        observation so the model can recover on the next iteration, and a
+        failed call is never presented as a successful tool result.
+        """
+        if action_name not in function_map:
+            available = ", ".join(function_map.keys())
+            return (
+                f"Tool '{action_name}' not found. "
+                f"Available tools: {available}"
+            )
+        try:
+            return function_map[action_name](tool_input)
+        except Exception as e:
+            logging.exception(f"Tool {action_name} failed: {e}")
+            return (
+                f"Tool {action_name} failed and produced no result: {e}. "
+                "Try again with valid arguments or use another tool."
+            )
+
     def _trim(self, text: str | Document) -> str:
         """
         Trim the text to the maximum token length.
@@ -222,14 +245,9 @@ class ReactAgent(BaseAgent):
                 logging.info(f"Action: {action_name}")
                 logging.info(f"Tool Input: {tool_input}")
                 function_map = self._format_function_map()
-                if action_name not in function_map:
-                    available = ", ".join(function_map.keys())
-                    result = (
-                        f"Tool '{action_name}' not found. "
-                        f"Available tools: {available}"
-                    )
-                else:
-                    result = function_map[action_name](tool_input)
+                result = self._safe_call_tool(
+                    function_map, action_name, tool_input
+                )
 
                 # trim the worker output to 1000 tokens, as we are appending
                 # all workers' logs and it can exceed the token limit if we
@@ -306,14 +324,9 @@ class ReactAgent(BaseAgent):
                 logging.info(f"Tool Input: {tool_input}")
                 print(f"Tool Input: {tool_input}")
                 function_map = self._format_function_map()
-                if action_name not in function_map:
-                    available = ", ".join(function_map.keys())
-                    result = (
-                        f"Tool '{action_name}' not found. "
-                        f"Available tools: {available}"
-                    )
-                else:
-                    result = function_map[action_name](tool_input)
+                result = self._safe_call_tool(
+                    function_map, action_name, tool_input
+                )
 
                 # trim the worker output to 1000 tokens, as we are appending
                 # all workers' logs and it can exceed the token limit if we

@@ -1,5 +1,6 @@
 import html
 import logging
+from copy import deepcopy
 from difflib import SequenceMatcher
 from typing import AnyStr, Generator, Optional, Type
 
@@ -411,7 +412,10 @@ class RewooAgentPipeline(BaseReasoning):
                 server_name = tool_name[len(MCP_TOOL_PREFIX) :]
                 entry = mcp_manager.get(server_name)
                 if entry:
-                    config = entry["config"]
+                    # Copy before passing down: never mutate the shared
+                    # manager config, otherwise the filter is silently lost on
+                    # the next conversation / regeneration.
+                    config = deepcopy(entry["config"])
                     enabled_tools = config.pop("enabled_tools", None)
                     mcp_tools = create_tools_from_config(config, enabled_tools)
                     tools.extend(mcp_tools)

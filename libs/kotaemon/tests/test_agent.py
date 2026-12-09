@@ -242,3 +242,106 @@ def test_react_agent_with_langchain_tools(
     response = agent("Tell me about Cinnamon AI company")
     openai_completion.assert_called()
     assert response.text == FINAL_RESPONSE_TEXT
+
+
+# ---------------------------------------------------------------------------
+# Tool failure resilience
+# ---------------------------------------------------------------------------
+
+
+class _ExplodingTool(BaseTool):
+    """A tool that always raises, simulating invalid args / service failure."""
+
+    name: str = "exploding"
+    description: str = "always fails"
+
+    def _run_tool(self, *args, **kwargs):
+        raise RuntimeError("boom: service unavailable")
+
+
+def _make_react_agent(llm) -> ReactAgent:
+    return ReactAgent(
+        llm=llm, plugins=[_ExplodingTool()], max_iterations=3
+    )
+
+
+def test_react_safe_call_unknown_tool_returns_message(llm) -> None:
+    """Unknown tool name yields an informative observation, not an exception."""
+    agent = _make_react_agent(llm)
+    function_map = agent._format_function_map()
+    result = agent._safe_call_tool(function_map, "does_not_exist", "input")
+    assert "not found" in result
+    assert "exploding" in result  # available tools are listed
+
+
+def test_react_safe_call_raised_exception_is_recoverable(llm) -> None:
+    """A raising tool is converted to an observation so the agent can recover."""
+    agent = _make_react_agent(llm)
+    function_map = agent._format_function_map()
+    result = agent._safe_call_tool(function_map, "exploding", "input")
+    assert "failed" in result.lower()
+    assert "boom" in result
+
+
+def test_react_agent_continues_after_tool_failure(llm) -> None:
+    """The full ReAct loop is not interrupted by a failing tool."""
+    responses = [
+        generate_chat_completion_obj(
+            text=(
+                "I need evidence.\n"
+                "Action: exploding\n"
+                "Action Input: something\n"
+            )
+        ),
+        generate_chat_completion_obj(text=FINAL_RESPONSE_TEXT),
+    ]
+    with patch(
+        "openai.resources.chat.completions.Completions.create",
+        side_effect=responses,
+    ):
+        agent = _make_react_agent(llm)
+        response = agent("a question")
+    # The agent still reaches a final answer instead of crashing.
+    assert response.status in ("finished", "stopped")
+    assert FINAL_RESPONSE_TEXT in response.text
+
+
+class _RewooExplodingPlugin:
+    """Minimal plugin object (not a BaseTool) that raises on invocation."""
+
+    name = "exploding"
+
+    def __call__(self, tool_input):
+        raise RuntimeError("boom: service unavailable")
+
+
+def test_rewoo_worker_survives_failing_tool(llm) -> None:
+    """A failing plugin is recorded as an error observation, not raised."""
+    from kotaemon.agents.io import BaseScratchPad
+
+    agent = RewooAgent(
+        planner_llm=llm,
+        solver_llm=llm,
+        plugins=[_RewooExplodingPlugin()],
+    )
+    planner_evidences = {"#E1": "exploding[some input]"}
+    worker_evidences, _, _ = agent._get_worker_evidence(
+        planner_evidences, [["#E1"]], BaseScratchPad()
+    )
+    evidence = worker_evidences["#E1"]
+    assert "exploding" in evidence
+    assert "failed" in evidence.lower()
+    # The failure text must not masquerade as real evidence.
+    assert evidence != "some input"
+
+
+def test_rewoo_invalid_plugin_still_no_evidence(llm) -> None:
+    """An unresolvable plugin name keeps the historical 'No evidence' path."""
+    from kotaemon.agents.io import BaseScratchPad
+
+    agent = RewooAgent(planner_llm=llm, solver_llm=llm, plugins=[])
+    planner_evidences = {"#E1": "ghost[x]"}
+    worker_evidences, _, _ = agent._get_worker_evidence(
+        planner_evidences, [["#E1"]], BaseScratchPad()
+    )
+    assert worker_evidences["#E1"] == "No evidence found."

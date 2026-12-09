@@ -4,7 +4,9 @@ from unittest.mock import patch
 import pytest
 
 from kotaemon.agents.tools.mcp import (
+    MAX_CONCURRENT_TOOL_CALLS,
     MCPTool,
+    MCPToolValidationError,
     _json_schema_type_to_python,
     _make_tool,
     build_args_model,
@@ -313,3 +315,233 @@ def test_mcp_tool_format_result_binary_content(mcp_tool: MCPTool) -> None:
         )
     )
     assert "[Binary data: image/png]" in result
+
+
+# ---------------------------------------------------------------------------
+# build_args_model: nullable / nested / composite / array support
+# ---------------------------------------------------------------------------
+
+
+def test_build_args_model_nullable_type_list() -> None:
+    """``{"type": ["string", "null"]}`` produces an optional field."""
+    schema = {
+        "properties": {"note": {"type": ["string", "null"]}},
+        "required": [],
+    }
+    model = build_args_model("t", schema)
+    field = model.model_fields["note"]
+    assert not field.is_required()
+    assert field.default is None
+
+
+def test_build_args_model_nullable_keyword() -> None:
+    """The ``nullable`` keyword is honoured."""
+    schema = {
+        "properties": {"flag": {"type": "boolean", "nullable": True}},
+    }
+    model = build_args_model("t", schema)
+    assert not model.model_fields["flag"].is_required()
+
+
+def test_build_args_model_nested_object() -> None:
+    """Nested object properties become a structured sub-model."""
+    schema = {
+        "properties": {
+            "filter": {
+                "type": "object",
+                "properties": {
+                    "field": {"type": "string"},
+                    "weight": {"type": "number"},
+                },
+                "required": ["field"],
+            }
+        },
+        "required": ["filter"],
+    }
+    model = build_args_model("t", schema)
+    # The nested payload validates end-to-end and is preserved structurally.
+    validated = model.model_validate(
+        {"filter": {"field": "title", "weight": 1.5}}
+    )
+    dumped = validated.model_dump()
+    assert dumped["filter"] == {"field": "title", "weight": 1.5}
+
+
+def test_build_args_model_array_with_items() -> None:
+    """Array fields keep their item type."""
+    schema = {
+        "properties": {"tags": {"type": "array", "items": {"type": "string"}}},
+    }
+    model = build_args_model("t", schema)
+    validated = model.model_validate({"tags": ["a", "b"]})
+    assert validated.model_dump()["tags"] == ["a", "b"]
+
+
+def test_build_args_model_anyof_composite() -> None:
+    """anyOf composite (including null) is accepted."""
+    schema = {
+        "properties": {
+            "value": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer"},
+                    {"type": "null"},
+                ]
+            }
+        },
+    }
+    model = build_args_model("t", schema)
+    assert not model.model_fields["value"].is_required()
+    model(value="text")
+    model(value=3)
+    model(value=None)
+
+
+# ---------------------------------------------------------------------------
+# MCPTool structured argument handling
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def search_tool() -> MCPTool:
+    """Two-required-parameter tool (search term + count)."""
+    schema = {
+        "properties": {
+            "query": {"type": "string", "description": "search term"},
+            "count": {"type": "integer", "description": "max results"},
+            "note": {"type": ["string", "null"], "description": "optional"},
+            "filter": {
+                "type": "object",
+                "properties": {"field": {"type": "string"}},
+            },
+        },
+        "required": ["query", "count"],
+    }
+    return MCPTool(
+        name="search",
+        description="structured search",
+        args_schema=build_args_model("search", schema),
+        server_transport="stdio",
+        server_command="fake",
+        mcp_tool_name="search",
+    )
+
+
+def test_structured_json_object_arguments_preserved(search_tool: MCPTool) -> None:
+    """A JSON object string reaches validation as an intact dict."""
+    payload = '{"query": "python", "count": 5, "note": null}'
+    args = search_tool._build_tool_args(payload)
+    assert args == {"query": "python", "count": 5, "note": None}
+
+
+def test_nested_arguments_preserved(search_tool: MCPTool) -> None:
+    """Nested object/array payloads are forwarded exactly as provided."""
+    payload = (
+        '{"query": "python", "count": 2, '
+        '"filter": {"field": "title"}, "note": "x"}'
+    )
+    args = search_tool._build_tool_args(payload)
+    assert args["filter"] == {"field": "title"}
+    assert args["query"] == "python"
+
+
+def test_dict_input_forwarded_whole(search_tool: MCPTool) -> None:
+    """Dict tool input is not unpacked into kwargs."""
+    args = search_tool._build_tool_args({"query": "x", "count": 2})
+    assert args == {"query": "x", "count": 2}
+
+
+def test_missing_required_param_raises_validation_error(
+    search_tool: MCPTool,
+) -> None:
+    """Missing required parameter is a validation error, not a server call."""
+    with pytest.raises(MCPToolValidationError):
+        search_tool._build_tool_args('{"query": "python"}')
+
+
+def test_wrong_type_raises_validation_error(search_tool: MCPTool) -> None:
+    """A count supplied as a non-integer string is rejected."""
+    with pytest.raises(MCPToolValidationError):
+        search_tool._build_tool_args('{"query": "python", "count": "five"}')
+
+
+def test_invalid_arguments_have_no_tool_side_effect(search_tool: MCPTool) -> None:
+    """Validation failure returns an observation and never opens a connection."""
+    invoked = {"count": 0}
+
+    async def _fake_arun(tool_args):
+        invoked["count"] += 1
+        return "should-not-happen"
+
+    search_tool._arun_tool_with_args = _fake_arun  # type: ignore[method-assign]
+
+    with patch("kotaemon.agents.tools.mcp._run_async") as mock_run_async:
+        result = search_tool.run('{"query": "python"}')  # count missing
+
+    assert "validation error" in result.lower()
+    mock_run_async.assert_not_called()
+    assert invoked["count"] == 0
+
+
+def test_single_string_remains_supported() -> None:
+    """Plain string input still maps onto the single declared field."""
+    schema = {
+        "properties": {"url": {"type": "string"}},
+        "required": ["url"],
+    }
+    tool = MCPTool(
+        name="fetch",
+        args_schema=build_args_model("fetch", schema),
+        server_transport="stdio",
+        server_command="fake",
+        mcp_tool_name="fetch",
+    )
+    assert tool._build_tool_args("https://example.com") == {
+        "url": "https://example.com"
+    }
+
+
+def test_valid_structured_call_reaches_server_with_exact_args(
+    search_tool: MCPTool,
+) -> None:
+    """On success the MCP server receives the structured payload verbatim."""
+    captured = {}
+
+    async def _fake_arun(tool_args):
+        captured.update(tool_args)
+        return "ok"
+
+    search_tool._arun_tool_with_args = _fake_arun  # type: ignore[method-assign]
+    # Drive the coroutine directly to avoid event-loop plumbing in tests.
+    async def _drive():
+        return await search_tool._arun_tool_with_args(
+            search_tool._build_tool_args(
+                '{"query": "py", "count": 3, "filter": {"field": "t"}}'
+            )
+        )
+
+    import asyncio
+
+    asyncio.run(_drive())
+    assert captured["query"] == "py"
+    assert captured["count"] == 3
+    assert captured["filter"] == {"field": "t"}
+
+
+def test_explicit_null_is_preserved(search_tool: MCPTool) -> None:
+    """An explicit null for a nullable field is forwarded, not dropped."""
+    args = search_tool._build_tool_args(
+        '{"query": "q", "count": 1, "note": null}'
+    )
+    assert "note" in args
+    assert args["note"] is None
+
+
+# ---------------------------------------------------------------------------
+# Concurrency bound
+# ---------------------------------------------------------------------------
+
+
+def test_concurrency_constant_is_four() -> None:
+    """The process-wide active-call cap matches the required bound."""
+    assert MAX_CONCURRENT_TOOL_CALLS == 4

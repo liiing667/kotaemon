@@ -351,14 +351,33 @@ class SettingsPage(BasePage):
                         info = reasoning.get_info()
                         gr.Markdown(f"**{info['name']}**: {info['description']}")
                     for n, si in sig.settings.items():
-                        obj = render_setting_item(si, si.value)
+                        render_item = si
+                        if n == "tools" and si.component == "checkboxgroup":
+                            # Make sure every registered MCP server is an
+                            # available choice at render time. Otherwise a
+                            # saved selection referencing an MCP server is
+                            # silently dropped when the app reopens.
+                            try:
+                                mcp_choices = (
+                                    mcp_manager.list_registered_mcp_servers()
+                                )
+                            except Exception:
+                                mcp_choices = []
+                            merged_choices = list(si.choices)
+                            for choice in mcp_choices:
+                                if choice not in merged_choices:
+                                    merged_choices.append(choice)
+                            render_item = si.model_copy(
+                                update={"choices": merged_choices}
+                            )
+                        obj = render_setting_item(render_item, render_item.value)
                         self._components[f"reasoning.options.{pn}.{n}"] = obj
                         if n == "tools" and si.component == "checkboxgroup":
                             self._reasoning_tool_components.append(obj)
                             self._reasoning_tool_base_choices.append(
                                 [
                                     choice
-                                    for choice in si.choices
+                                    for choice in render_item.choices
                                     if not choice.startswith(MCP_TOOL_PREFIX)
                                 ]
                             )
@@ -383,6 +402,29 @@ class SettingsPage(BasePage):
             result = session.exec(statement).all()
             if result:
                 settings = result[0].setting
+
+        # Backfill any keys missing from older saved settings so newly added
+        # options never cause a KeyError, and drop stale keys that no longer
+        # exist in the current schema.
+        settings = {**self._settings_dict, **settings}
+        settings = {
+            key: settings[key] for key in self._settings_keys if key in settings
+        }
+
+        # Normalise checkbox-group values: a saved MCP server may have been
+        # removed since the setting was stored, so drop selections that are no
+        # part of the currently available choices.
+        for name in self.component_names():
+            component = self._components.get(name)
+            value = settings.get(name)
+            if isinstance(component, gr.CheckboxGroup) and isinstance(value, list):
+                # Gradio choices may be either plain values or
+                # (label, value) tuples; normalise to the stored value.
+                available = {
+                    choice[1] if isinstance(choice, (tuple, list)) else choice
+                    for choice in component.choices
+                }
+                settings[name] = [item for item in value if item in available]
 
         output = [settings]
         output += tuple(settings[name] for name in self.component_names())
